@@ -20,11 +20,11 @@ FIELDS = ("guestName", "guestEmail", "room", "checkIn", "checkOut")
 BODY_DETAIL = "The body must be JSON with guestName, guestEmail, room, checkIn and checkOut."
 DATE_DETAIL = "checkIn and checkOut must be dates such as 2026-11-12."
 
+query_count = 0
 
 def problem(status: int, title: str, detail: str) -> JSONResponse:
     return JSONResponse({"title": title, "status": status, "detail": detail}, status,
                         media_type="application/problem+json")
-
 
 def parse_date(text: Any) -> date | None:
     if not isinstance(text, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
@@ -34,7 +34,6 @@ def parse_date(text: Any) -> date | None:
     except ValueError:
         return None
 
-
 def to_http(result: BookingResult) -> JSONResponse:
     if result.outcome == "Accepted":
         return JSONResponse({"id": result.reservation_id, "status": "Confirmed",
@@ -43,8 +42,8 @@ def to_http(result: BookingResult) -> JSONResponse:
         return problem(409, "Unavailable", "The room is booked for at least one night of this stay.")
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
-
-def create_app(rooms: list[Room], unit_of_work: UnitOfWork) -> FastAPI:
+def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache) -> FastAPI:
+    global query_count
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     @app.exception_handler(RequestValidationError)
@@ -55,8 +54,13 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork) -> FastAPI:
     def contract() -> Response:
         return Response(Path("docs/openapi.yaml").read_text(encoding="utf-8"), media_type="application/yaml")
 
+    @app.get("/stats")
+    def stats() -> JSONResponse:
+        return JSONResponse({"queries": query_count, "cache_version": cache.version})
+
     @app.get("/rooms/availability")
     def find_free_rooms(checkIn: str = "", checkOut: str = "", limit: str = "20", after: str = "") -> JSONResponse:
+        global query_count
         check_in, check_out = parse_date(checkIn), parse_date(checkOut)
         if check_in is None or check_out is None:
             return problem(400, "InvalidDates", DATE_DETAIL)
@@ -66,15 +70,27 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork) -> FastAPI:
         if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
             return problem(400, "InvalidRequest", "limit must be a whole number from 1 to 100.")
 
+        # Cache-aside: check Redis first
+        cached = cache.get(checkIn, checkOut)
+        if cached:
+            return JSONResponse(cached)
+
+        # Cache miss: query the database
         with unit_of_work() as service:
             free = service.find_free_rooms(stay)
+            query_count += 1
+        
         rest = sorted((room for room in free if room.number > after), key=lambda room: room.number)
         page = rest[:int(limit)]
-        return JSONResponse({
+        response_data = {
             "checkIn": checkIn, "checkOut": checkOut,
             "rooms": [{"number": room.number, "type": room.type} for room in page],
             "next": page[-1].number if len(rest) > len(page) else None,
-        })
+        }
+        
+        # Save to cache for 30 seconds
+        cache.set(checkIn, checkOut, response_data, ttl=30)
+        return JSONResponse(response_data)
 
     @app.post("/reservations")
     def reserve(body: Any = Body(None)) -> JSONResponse:
@@ -89,6 +105,11 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork) -> FastAPI:
 
         with unit_of_work() as service:
             result = service.reserve(Guest(body["guestName"], body["guestEmail"]), room, DateRange(check_in, check_out))
+        
+        # Invalidate cache on successful booking
+        if result.outcome == "Accepted":
+            cache.invalidate()
+            
         return to_http(result)
 
     @app.delete("/reservations/{reservation_id}")
@@ -97,6 +118,9 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork) -> FastAPI:
             cancelled = service.cancel(reservation_id)
         if not cancelled:
             return problem(404, "NotFound", f"There is no confirmed reservation {reservation_id}.")
+        
+        # Invalidate cache on cancellation
+        cache.invalidate()
         return Response(status_code=204)
 
     return app

@@ -1,4 +1,4 @@
-"""P07 - Hotel booking: the P06 app behind an HTTP API, with its reservations in PostgreSQL."""
+"""P08 - Hotel booking: the P07 app with a Redis cache for availability searches."""
 from __future__ import annotations
 
 import os
@@ -8,11 +8,13 @@ import time
 from contextlib import contextmanager
 from datetime import date
 
+import redis
 import uvicorn
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from hotel_booking.api import create_app
+from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.notifications.internal import EmailNotificationSender
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import InMemoryReservationStore, PostgresReservationStore
@@ -70,6 +72,10 @@ def run_api() -> None:
     engine = create_engine(f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_DB_PORT', '5432')}/hotel")
     rooms = PostgresRoomCatalog(engine).all()
     email = EmailNotificationSender()
+    
+    # Redis cache wiring
+    redis_client = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
+    cache = AvailabilityCache(redis_client)
 
     @contextmanager
     def unit_of_work():
@@ -79,7 +85,7 @@ def run_api() -> None:
             store.save_changes()
 
     print("Starting API on http://localhost:5080 ...")
-    uvicorn.run(create_app(rooms, unit_of_work), host="localhost", port=5080, log_level="warning")
+    uvicorn.run(create_app(rooms, unit_of_work, cache), host="localhost", port=5080, log_level="warning")
 
 if __name__ == "__main__":
     if "--race" in sys.argv:

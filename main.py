@@ -1,68 +1,64 @@
+from __future__ import annotations
 import sys
 import threading
+import time
 from datetime import date
-from hotel_booking.domain import Room
-from hotel_booking.stores import InMemoryBookingStore
-from hotel_booking.notifications import EmailSender, SmsSender
-from hotel_booking.booking import BookingService
+from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
+from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.rooms import Room
+from hotel_booking.rooms.internal import InMemoryRoomCatalog
 
-def run_demo():
-    print("--- Running Hotel Booking Demo ---")
-    store = InMemoryBookingStore()
-    # Benefit: We can easily swap EmailSender for SmsSender without touching BookingService!
-    notifier = EmailSender() 
-    service = BookingService(store, notifier)
+R7 = Room("R7", "Standard")
+R8 = Room("R8", "Deluxe")
+MAYA = Guest("Maya", "maya@example.com")
+OMAR = Guest("Omar", "omar@example.com")
+NORA = Guest("Nora", "nora@example.com")
+
+CATALOG = InMemoryRoomCatalog([R7, R8])
+
+def nov(check_in: int, check_out: int) -> DateRange:
+    return DateRange(date(2026, 11, check_in), date(2026, 11, check_out))
+
+def names(rooms: list[Room]) -> str:
+    return ", ".join(room.number for room in rooms)
+
+def run_demo() -> None:
+    store = InMemoryReservationStore()
+    email = EmailNotificationSender()
+    service = BookingService(CATALOG.all(), store, email)
+
+    print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
+    print(f"Maya books R7 12-14 Nov: {service.reserve(MAYA, R7, nov(12, 14))}")
+    print(f"Omar books R7 13-15 Nov: {service.reserve(OMAR, R7, nov(13, 15))}")
+    print(f"Nora books R7 14-16 Nov: {service.reserve(NORA, R7, nov(14, 16))}")
+    print(f"Omar books R8 15-15 Nov: {service.reserve(OMAR, R8, nov(15, 15))}")
+    print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
+    print(f"Maya cancels R101: {service.cancel('R101')}")
+    print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
+    print(f"Confirmation emails sent: {email.sent}")
+
+def run_race() -> None:
+    store = InMemoryReservationStore()
+    service = BookingService(CATALOG.all(), store, EmailNotificationSender(), slow_step_seconds=0.5)
+    stay = nov(12, 14)
+    results: dict[str, BookingResult] = {}
+
+    print("Maya and Omar both book R7 for 12-14 Nov at the same moment...")
+    maya_request = threading.Thread(target=lambda: results.update({"Maya": service.reserve(MAYA, R7, stay)}))
+    omar_request = threading.Thread(target=lambda: results.update({"Omar": service.reserve(OMAR, R7, stay)}))
     
-    service.add_room(Room("R7", "standard"))
-    service.add_room(Room("R8", "deluxe"))
+    maya_request.start()
+    time.sleep(0.1)
+    omar_request.start()
+    maya_request.join()
+    omar_request.join()
 
-    print("1. Maya books R7 for 12-14 Nov:")
-    res1 = service.book_room("R7", "Maya", date(2023, 11, 12), date(2023, 11, 14))
-    print(f"   Result: {res1}")
-
-    print("\n2. Omar tries to book R7 for 13-15 Nov (Clash):")
-    res2 = service.book_room("R7", "Omar", date(2023, 11, 13), date(2023, 11, 15))
-    print(f"   Result: {res2}")
-
-    print("\n3. Free rooms for 12-14 Nov:")
-    free = service.search_free_rooms(date(2023, 11, 12), date(2023, 11, 14))
-    print(f"   Result: {[r.room_id for r in free]}")
-
-    print("\n4. Maya cancels:")
-    service.cancel_booking("R100")
-    print(f"   Result: {service.view_booking('R100').status}")
-
-def run_race():
-    print("\n--- Running Race Condition Demo ---")
-    store = InMemoryBookingStore()
-    service = BookingService(store, EmailSender())
-    service.add_room(Room("R7", "standard"))
-
-    def book_maya():
-        res = service.book_room("R7", "Maya", date(2023, 11, 12), date(2023, 11, 14))
-        print(f"Maya got: {res}")
-
-    def book_omar():
-        res = service.book_room("R7", "Omar", date(2023, 11, 12), date(2023, 11, 14))
-        print(f"Omar got: {res}")
-
-    t1 = threading.Thread(target=book_maya)
-    t2 = threading.Thread(target=book_omar)
-    
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-    
-    # Check if double booking occurred
-    overlaps = store.find_overlapping("R7", date(2023, 11, 12), date(2023, 11, 14))
-    if len(overlaps) > 1:
-        print("Double booking!")
-    else:
-        print("Race condition avoided (or didn't trigger this time).")
+    print(f"Maya: {results['Maya']}")
+    print(f"Omar: {results['Omar']}")
+    confirmed = store.count_confirmed(R7, stay)
+    print(f"Confirmed reservations for R7 on 12-14 Nov: {confirmed}")
+    print("Double booking! Both requests checked before either one saved." if confirmed > 1 else "Only one guest has R7.")
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--race":
-        run_race()
-    else:
-        run_demo()
+    run_race() if "--race" in sys.argv else run_demo()

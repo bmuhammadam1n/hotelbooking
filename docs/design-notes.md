@@ -48,3 +48,20 @@ Refactoring is the process of restructuring existing computer code **without cha
 - Tests: 8 passing (same as Before)
 - Demo: same 9 lines (same as Before)
 - Race: still double-books (same as Before, fixed in P09)
+
+## P07 Design Notes
+### API decisions
+- Free rooms are returned in text order of the room number (R10 comes before R7).
+- Clients compare the `title` field in errors; `detail` is for humans and may change.
+- Room type is catalog data from the rooms table, not a fixed enum.
+
+### API tests
+- Search: GET returns 200 with R7 and R8.
+- Book twice: POST returns 201, then 409 Unavailable.
+- Wrong dates: POST returns 400 InvalidDates with application/problem+json.
+- Cancel twice: DELETE returns 204, then 404 NotFound.
+
+### After
+- Checks: 15 green (12 tests + 3 contracts).
+- API: Seven curl requests match expected outputs exactly.
+- Restart check: Booking survived app restart, proving PostgreSQL persistence.

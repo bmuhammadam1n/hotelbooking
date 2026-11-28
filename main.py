@@ -1,13 +1,23 @@
+"""P07 - Hotel booking: the P06 app behind an HTTP API, with its reservations in PostgreSQL."""
 from __future__ import annotations
+
+import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date
+
+import uvicorn
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from hotel_booking.api import create_app
 from hotel_booking.notifications.internal import EmailNotificationSender
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
-from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.reservations.internal import InMemoryReservationStore, PostgresReservationStore
 from hotel_booking.rooms import Room
-from hotel_booking.rooms.internal import InMemoryRoomCatalog
+from hotel_booking.rooms.internal import InMemoryRoomCatalog, PostgresRoomCatalog
 
 R7 = Room("R7", "Standard")
 R8 = Room("R8", "Deluxe")
@@ -27,7 +37,6 @@ def run_demo() -> None:
     store = InMemoryReservationStore()
     email = EmailNotificationSender()
     service = BookingService(CATALOG.all(), store, email)
-
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
     print(f"Maya books R7 12-14 Nov: {service.reserve(MAYA, R7, nov(12, 14))}")
     print(f"Omar books R7 13-15 Nov: {service.reserve(OMAR, R7, nov(13, 15))}")
@@ -43,22 +52,39 @@ def run_race() -> None:
     service = BookingService(CATALOG.all(), store, EmailNotificationSender(), slow_step_seconds=0.5)
     stay = nov(12, 14)
     results: dict[str, BookingResult] = {}
-
     print("Maya and Omar both book R7 for 12-14 Nov at the same moment...")
     maya_request = threading.Thread(target=lambda: results.update({"Maya": service.reserve(MAYA, R7, stay)}))
     omar_request = threading.Thread(target=lambda: results.update({"Omar": service.reserve(OMAR, R7, stay)}))
-    
     maya_request.start()
     time.sleep(0.1)
     omar_request.start()
     maya_request.join()
     omar_request.join()
-
     print(f"Maya: {results['Maya']}")
     print(f"Omar: {results['Omar']}")
     confirmed = store.count_confirmed(R7, stay)
     print(f"Confirmed reservations for R7 on 12-14 Nov: {confirmed}")
     print("Double booking! Both requests checked before either one saved." if confirmed > 1 else "Only one guest has R7.")
 
+def run_api() -> None:
+    engine = create_engine(f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_DB_PORT', '5432')}/hotel")
+    rooms = PostgresRoomCatalog(engine).all()
+    email = EmailNotificationSender()
+
+    @contextmanager
+    def unit_of_work():
+        with Session(engine) as session:
+            store = PostgresReservationStore(session, rooms)
+            yield BookingService(rooms, store, email)
+            store.save_changes()
+
+    print("Starting API on http://localhost:5080 ...")
+    uvicorn.run(create_app(rooms, unit_of_work), host="localhost", port=5080, log_level="warning")
+
 if __name__ == "__main__":
-    run_race() if "--race" in sys.argv else run_demo()
+    if "--race" in sys.argv:
+        run_race()
+    elif "--demo" in sys.argv:
+        run_demo()
+    else:
+        run_api()

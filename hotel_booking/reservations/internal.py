@@ -1,27 +1,30 @@
 from __future__ import annotations
-
 from datetime import date
-
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
-
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
 from hotel_booking.rooms import Room
+from hotel_booking.reservations.booking import OverlapRejected
 
+class InMemoryIdGenerator:
+    def __init__(self) -> None:
+        self._next = 101
+    def next_id(self) -> str:
+        res = f"R{self._next}"
+        self._next += 1
+        return res
 
 class InMemoryReservationStore:
-    """Keeps reservations in a list. PostgresReservationStore below has the same methods."""
-
     def __init__(self) -> None:
         self._rows: list[Reservation] = []
-
-    def count(self) -> int:
-        return len(self._rows)
 
     def has_overlap(self, room: Room, stay: DateRange) -> bool:
         return any(row.blocks(room, stay) for row in self._rows)
 
     def save(self, reservation: Reservation) -> None:
+        if self.has_overlap(reservation.room, reservation.stay):
+            raise OverlapRejected()
         self._rows.append(reservation)
 
     def find(self, reservation_id: str) -> Reservation | None:
@@ -30,14 +33,10 @@ class InMemoryReservationStore:
     def count_confirmed(self, room: Room, stay: DateRange) -> int:
         return sum(1 for row in self._rows if row.blocks(room, stay))
 
-
 class ReservationsTables(DeclarativeBase):
-    """The tables the Reservations module owns."""
     pass
 
-
 class ReservationRow(ReservationsTables):
-    """One row of the reservations table in db/init.sql."""
     __tablename__ = "reservations"
     id: Mapped[str] = mapped_column(primary_key=True)
     guest_name: Mapped[str]
@@ -47,18 +46,19 @@ class ReservationRow(ReservationsTables):
     check_out: Mapped[date]
     status: Mapped[str]
 
+class PostgresIdGenerator:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def next_id(self) -> str:
+        result = self._session.execute(text("SELECT nextval('reservation_id_seq')")).scalar()
+        return f"R{result}"
 
 class PostgresReservationStore:
-    """Keeps reservations in PostgreSQL. main.py creates one per request (a unit of work): it
-    remembers the reservations it hands out, and save_changes writes their changes and commits."""
-
     def __init__(self, session: Session, rooms: list[Room]) -> None:
         self._session = session
         self._rooms = {room.number: room for room in rooms}
         self._loaded: list[tuple[ReservationRow, Reservation]] = []
-
-    def count(self) -> int:
-        return self._session.scalar(select(func.count()).select_from(ReservationRow))
 
     def has_overlap(self, room: Room, stay: DateRange) -> bool:
         return self._session.scalar(select(exists().where(
@@ -79,7 +79,13 @@ class PostgresReservationStore:
             status=reservation.status
         )
         self._session.add(row)
-        self._session.flush()
+        try:
+            self._session.flush()
+        except IntegrityError as e:
+            self._session.rollback()
+            if "reservations_no_overlap" in str(e.orig):
+                raise OverlapRejected()
+            raise
 
     def find(self, reservation_id: str) -> Reservation | None:
         row = self._session.get(ReservationRow, reservation_id)
@@ -107,7 +113,6 @@ class PostgresReservationStore:
         ))
 
     def save_changes(self) -> None:
-        """The end of the request: copy each loaded reservation's status to its row; SQLAlchemy writes what changed."""
         for row, reservation in self._loaded:
             row.status = reservation.status
         self._session.commit()

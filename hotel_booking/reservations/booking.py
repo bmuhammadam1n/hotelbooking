@@ -6,8 +6,14 @@ from hotel_booking.notifications import Confirmation, NotificationSender
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation, ReservationStatus
 from hotel_booking.rooms import Room
 
+class OverlapRejected(Exception):
+    """Raised by the store when the database rejects an overlapping booking."""
+    pass
+
+class NextReservationId(Protocol):
+    def next_id(self) -> str: ...
+
 class ReservationStore(Protocol):
-    def count(self) -> int: ...
     def has_overlap(self, room: Room, stay: DateRange) -> bool: ...
     def save(self, reservation: Reservation) -> None: ...
     def find(self, reservation_id: str) -> Reservation | None: ...
@@ -22,10 +28,11 @@ class BookingResult:
         return self.outcome if self.reservation_id is None else f"{self.outcome} {self.reservation_id}"
 
 class BookingService:
-    def __init__(self, rooms: list[Room], store: ReservationStore, notifications: NotificationSender, slow_step_seconds: float = 0) -> None:
+    def __init__(self, rooms: list[Room], store: ReservationStore, notifications: NotificationSender, id_generator: NextReservationId, slow_step_seconds: float = 0) -> None:
         self.rooms = rooms
         self.store = store
         self.notifications = notifications
+        self.id_generator = id_generator
         self.slow_step_seconds = slow_step_seconds
 
     def find_free_rooms(self, stay: DateRange) -> list[Room]:
@@ -39,8 +46,14 @@ class BookingService:
         
         time.sleep(self.slow_step_seconds)
         
-        reservation = Reservation(f"R{101 + self.store.count()}", guest, room, stay)
-        self.store.save(reservation)
+        reservation_id = self.id_generator.next_id()
+        reservation = Reservation(reservation_id, guest, room, stay)
+        
+        try:
+            self.store.save(reservation)
+        except OverlapRejected:
+            return BookingResult("Unavailable")
+            
         try:
             self.notifications.send_confirmation(
                 Confirmation(reservation.id, guest.email, room.number, stay.check_in, stay.check_out)

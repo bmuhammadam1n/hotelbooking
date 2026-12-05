@@ -2,7 +2,7 @@ import unittest
 from datetime import date
 from hotel_booking.rooms import Room
 from hotel_booking.reservations import BookingService, DateRange, Guest
-from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.reservations.internal import InMemoryReservationStore, InMemoryIdGenerator
 from hotel_booking.notifications import Confirmation, NotificationSender
 
 class FakeNotificationSender(NotificationSender):
@@ -16,9 +16,10 @@ class FakeNotificationSender(NotificationSender):
 class TestBookingService(unittest.TestCase):
     def setUp(self):
         self.store = InMemoryReservationStore()
+        self.id_generator = InMemoryIdGenerator()
         self.notifier = FakeNotificationSender()
         self.rooms = [Room("R7", "Standard"), Room("R8", "Deluxe")]
-        self.service = BookingService(self.rooms, self.store, self.notifier)
+        self.service = BookingService(self.rooms, self.store, self.notifier, self.id_generator)
         self.maya = Guest("Maya", "maya@example.com")
         self.omar = Guest("Omar", "omar@example.com")
 

@@ -1,4 +1,5 @@
-"""The six API tests: HTTP in, HTTP out, with the reservations in a list and Redis cache."""
+"""The six API tests + 2 concurrency tests."""
+import threading
 import unittest
 from contextlib import contextmanager
 
@@ -9,7 +10,7 @@ from hotel_booking.api import create_app
 from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.notifications.internal import EmailNotificationSender
 from hotel_booking.reservations import BookingService
-from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.reservations.internal import InMemoryIdGenerator, InMemoryReservationStore
 from hotel_booking.rooms import Room
 
 R7 = Room("R7", "Standard")
@@ -18,19 +19,24 @@ SEARCH = "/rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14"
 MAYA = {"guestName": "Maya", "guestEmail": "maya@example.com", "room": "R7", "checkIn": "2026-11-12", "checkOut": "2026-11-14"}
 OMAR = {"guestName": "Omar", "guestEmail": "omar@example.com", "room": "R7", "checkIn": "2026-11-13", "checkOut": "2026-11-15"}
 
+class TestIdGenerator:
+    def __init__(self):
+        self._next = 101
+    def next_id(self) -> str:
+        res = f"R{self._next}"
+        self._next += 1
+        return res
 
 def new_client() -> TestClient:
-    """The web app with the in-memory store and a real Redis cache."""
-    service = BookingService([R7, R8], InMemoryReservationStore(), EmailNotificationSender())
-    redis_client = redis.Redis(host="localhost", port=6379, db=15, decode_responses=True)  # db=15 for tests
+    service = BookingService([R7, R8], InMemoryReservationStore(), EmailNotificationSender(), TestIdGenerator())
+    redis_client = redis.Redis(host="localhost", port=6379, db=15, decode_responses=True)
     cache = AvailabilityCache(redis_client)
-    redis_client.flushdb()  # Clear cache before each test
+    redis_client.flushdb()
     
     @contextmanager
     def unit_of_work():
         yield service
     return TestClient(create_app([R7, R8], unit_of_work, cache))
-
 
 class ApiTests(unittest.TestCase):
     def test_search_answers_200_with_the_free_rooms(self):
@@ -62,31 +68,47 @@ class ApiTests(unittest.TestCase):
         self.assertEqual("NotFound", second.json()["title"])
 
     def test_cache_increases_version_after_booking(self):
-        """After a booking, the cache version increases, forcing a fresh search."""
         client = new_client()
-        initial_stats = client.get("/stats").json()
-        initial_version = initial_stats["cache_version"]
-        
+        initial_version = client.get("/stats").json()["cache_version"]
         client.post("/reservations", json=MAYA)
-        
-        final_stats = client.get("/stats").json()
-        final_version = final_stats["cache_version"]
+        final_version = client.get("/stats").json()["cache_version"]
         self.assertEqual(initial_version + 1, final_version)
 
     def test_cache_increases_version_after_cancellation(self):
-        """After a cancellation, the cache version increases."""
         client = new_client()
         client.post("/reservations", json=MAYA)
-        
-        initial_stats = client.get("/stats").json()
-        initial_version = initial_stats["cache_version"]
-        
+        initial_version = client.get("/stats").json()["cache_version"]
         client.delete("/reservations/R101")
-        
-        final_stats = client.get("/stats").json()
-        final_version = final_stats["cache_version"]
+        final_version = client.get("/stats").json()["cache_version"]
         self.assertEqual(initial_version + 1, final_version)
 
+    def test_concurrent_bookings_one_succeeds_one_fails(self):
+        """Two concurrent bookings for the same room/dates: one 201, one 409."""
+        client = new_client()
+        results = []
+        def book(guest_name: str, guest_email: str):
+            payload = {"guestName": guest_name, "guestEmail": guest_email, "room": "R7", "checkIn": "2026-11-12", "checkOut": "2026-11-14"}
+            response = client.post("/reservations", json=payload)
+            results.append(response.status_code)
+
+        t1 = threading.Thread(target=book, args=("Maya", "maya@example.com"))
+        t2 = threading.Thread(target=book, args=("Omar", "omar@example.com"))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        
+        self.assertIn(201, results)
+        self.assertIn(409, results)
+        self.assertEqual(len(results), 2)
+
+    def test_stats_endpoint_returns_queries_and_version(self):
+        client = new_client()
+        response = client.get("/stats")
+        self.assertEqual(200, response.status_code)
+        data = response.json()
+        self.assertIn("queries", data)
+        self.assertIn("cache_version", data)
 
 if __name__ == "__main__":
     unittest.main()

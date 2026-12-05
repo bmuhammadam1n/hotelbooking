@@ -1,4 +1,4 @@
-"""P08 - Hotel booking: the P07 app with a Redis cache for availability searches."""
+"""P09 - Hotel booking: fixes the race condition with a PostgreSQL exclusion constraint."""
 from __future__ import annotations
 
 import os
@@ -17,7 +17,7 @@ from hotel_booking.api import create_app
 from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.notifications.internal import EmailNotificationSender
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
-from hotel_booking.reservations.internal import InMemoryReservationStore, PostgresReservationStore
+from hotel_booking.reservations.internal import InMemoryIdGenerator, InMemoryReservationStore, PostgresIdGenerator, PostgresReservationStore
 from hotel_booking.rooms import Room
 from hotel_booking.rooms.internal import InMemoryRoomCatalog, PostgresRoomCatalog
 
@@ -38,7 +38,7 @@ def names(rooms: list[Room]) -> str:
 def run_demo() -> None:
     store = InMemoryReservationStore()
     email = EmailNotificationSender()
-    service = BookingService(CATALOG.all(), store, email)
+    service = BookingService(CATALOG.all(), store, email, InMemoryIdGenerator())
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
     print(f"Maya books R7 12-14 Nov: {service.reserve(MAYA, R7, nov(12, 14))}")
     print(f"Omar books R7 13-15 Nov: {service.reserve(OMAR, R7, nov(13, 15))}")
@@ -51,7 +51,7 @@ def run_demo() -> None:
 
 def run_race() -> None:
     store = InMemoryReservationStore()
-    service = BookingService(CATALOG.all(), store, EmailNotificationSender(), slow_step_seconds=0.5)
+    service = BookingService(CATALOG.all(), store, EmailNotificationSender(), InMemoryIdGenerator(), slow_step_seconds=0.5)
     stay = nov(12, 14)
     results: dict[str, BookingResult] = {}
     print("Maya and Omar both book R7 for 12-14 Nov at the same moment...")
@@ -65,15 +65,15 @@ def run_race() -> None:
     print(f"Maya: {results['Maya']}")
     print(f"Omar: {results['Omar']}")
     confirmed = store.count_confirmed(R7, stay)
-    print(f"Confirmed reservations for R7 on 12-14 Nov: {confirmed}")
-    print("Double booking! Both requests checked before either one saved." if confirmed > 1 else "Only one guest has R7.")
+    print("Only one guest has R7." if confirmed == 1 else f"Confirmed reservations for R7 on 12-14 Nov: {confirmed}")
 
 def run_api() -> None:
+    port = int(os.getenv("HOTEL_PORT", "5080"))
+    slow_step = float(os.getenv("HOTEL_SLOW_STEP", "0"))
+    
     engine = create_engine(f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_DB_PORT', '5432')}/hotel")
     rooms = PostgresRoomCatalog(engine).all()
     email = EmailNotificationSender()
-    
-    # Redis cache wiring
     redis_client = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
     cache = AvailabilityCache(redis_client)
 
@@ -81,11 +81,12 @@ def run_api() -> None:
     def unit_of_work():
         with Session(engine) as session:
             store = PostgresReservationStore(session, rooms)
-            yield BookingService(rooms, store, email)
+            id_gen = PostgresIdGenerator(session)
+            yield BookingService(rooms, store, email, id_gen, slow_step_seconds=slow_step)
             store.save_changes()
 
-    print("Starting API on http://localhost:5080 ...")
-    uvicorn.run(create_app(rooms, unit_of_work, cache), host="localhost", port=5080, log_level="warning")
+    print(f"Starting API on http://localhost:{port} ...")
+    uvicorn.run(create_app(rooms, unit_of_work, cache), host="localhost", port=port, log_level="warning")
 
 if __name__ == "__main__":
     if "--race" in sys.argv:

@@ -11,6 +11,7 @@ from fastapi import Body, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
+from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.rooms import Room
 
@@ -42,7 +43,7 @@ def to_http(result: BookingResult) -> JSONResponse:
         return problem(409, "Unavailable", "The room is booked for at least one night of this stay.")
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
-def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache) -> FastAPI:
+def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache, notifier) -> FastAPI:
     global query_count
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
@@ -56,7 +57,17 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache) -> FastAPI:
 
     @app.get("/stats")
     def stats() -> JSONResponse:
-        return JSONResponse({"queries": query_count, "cache_version": cache.version})
+        counts = notifier.counts if hasattr(notifier, 'counts') else NotificationCounts()
+        return JSONResponse({
+            "queries": query_count, 
+            "cache_version": cache.version,
+            "notifications": {
+                "enqueued": counts.enqueued,
+                "refused": counts.refused,
+                "completed": counts.completed,
+                "failed": counts.failed,
+            }
+        })
 
     @app.get("/rooms/availability")
     def find_free_rooms(checkIn: str = "", checkOut: str = "", limit: str = "20", after: str = "") -> JSONResponse:
@@ -70,12 +81,10 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache) -> FastAPI:
         if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
             return problem(400, "InvalidRequest", "limit must be a whole number from 1 to 100.")
 
-        # Cache-aside: check Redis first
         cached = cache.get(checkIn, checkOut)
         if cached:
             return JSONResponse(cached)
 
-        # Cache miss: query the database
         with unit_of_work() as service:
             free = service.find_free_rooms(stay)
             query_count += 1
@@ -88,7 +97,6 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache) -> FastAPI:
             "next": page[-1].number if len(rest) > len(page) else None,
         }
         
-        # Save to cache for 30 seconds
         cache.set(checkIn, checkOut, response_data, ttl=30)
         return JSONResponse(response_data)
 
@@ -106,7 +114,6 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache) -> FastAPI:
         with unit_of_work() as service:
             result = service.reserve(Guest(body["guestName"], body["guestEmail"]), room, DateRange(check_in, check_out))
         
-        # Invalidate cache on successful booking
         if result.outcome == "Accepted":
             cache.invalidate()
             
@@ -119,7 +126,6 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache) -> FastAPI:
         if not cancelled:
             return problem(404, "NotFound", f"There is no confirmed reservation {reservation_id}.")
         
-        # Invalidate cache on cancellation
         cache.invalidate()
         return Response(status_code=204)
 

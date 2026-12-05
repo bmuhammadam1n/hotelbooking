@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
@@ -13,3 +14,10 @@ class Confirmation:
 
 class NotificationSender(Protocol):
     def send_confirmation(self, confirmation: Confirmation) -> None: ...
+
+class NotificationCounts:
+    def __init__(self) -> None:
+        self.enqueued: int = 0
+        self.refused: int = 0
+        self.completed: int = 0
+        self.failed: int = 0

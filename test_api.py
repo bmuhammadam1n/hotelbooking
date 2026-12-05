@@ -1,6 +1,7 @@
-"""The six API tests + 2 concurrency tests."""
+"""The API tests + 3 queue tests."""
 import threading
 import unittest
+import datetime
 from contextlib import contextmanager
 
 import redis
@@ -8,9 +9,10 @@ from fastapi.testclient import TestClient
 
 from hotel_booking.api import create_app
 from hotel_booking.api_cache import AvailabilityCache
-from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications import Confirmation
+from hotel_booking.notifications.internal import QueuedNotificationSender
+from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.reservations import BookingService
-from hotel_booking.reservations.internal import InMemoryIdGenerator, InMemoryReservationStore
 from hotel_booking.rooms import Room
 
 R7 = Room("R7", "Standard")
@@ -28,7 +30,8 @@ class TestIdGenerator:
         return res
 
 def new_client() -> TestClient:
-    service = BookingService([R7, R8], InMemoryReservationStore(), EmailNotificationSender(), TestIdGenerator())
+    notifier = QueuedNotificationSender(maxsize=10, worker_delay=0.01)
+    service = BookingService([R7, R8], InMemoryReservationStore(), notifier, TestIdGenerator())
     redis_client = redis.Redis(host="localhost", port=6379, db=15, decode_responses=True)
     cache = AvailabilityCache(redis_client)
     redis_client.flushdb()
@@ -36,7 +39,7 @@ def new_client() -> TestClient:
     @contextmanager
     def unit_of_work():
         yield service
-    return TestClient(create_app([R7, R8], unit_of_work, cache))
+    return TestClient(create_app([R7, R8], unit_of_work, cache, notifier))
 
 class ApiTests(unittest.TestCase):
     def test_search_answers_200_with_the_free_rooms(self):
@@ -83,7 +86,6 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(initial_version + 1, final_version)
 
     def test_concurrent_bookings_one_succeeds_one_fails(self):
-        """Two concurrent bookings for the same room/dates: one 201, one 409."""
         client = new_client()
         results = []
         def book(guest_name: str, guest_email: str):
@@ -109,6 +111,35 @@ class ApiTests(unittest.TestCase):
         data = response.json()
         self.assertIn("queries", data)
         self.assertIn("cache_version", data)
+
+    def test_stats_endpoint_includes_notification_counters(self):
+        client = new_client()
+        response = client.get("/stats")
+        self.assertEqual(200, response.status_code)
+        data = response.json()
+        self.assertIn("notifications", data)
+        self.assertIn("enqueued", data["notifications"])
+
+    def test_successful_booking_increments_enqueued_counter(self):
+        client = new_client()
+        initial = client.get("/stats").json()["notifications"]["enqueued"]
+        client.post("/reservations", json=MAYA)
+        final = client.get("/stats").json()["notifications"]["enqueued"]
+        self.assertEqual(initial + 1, final)
+
+    def test_queued_sender_refuses_when_full_without_raising(self):
+        sender = QueuedNotificationSender(maxsize=1, worker_delay=10.0)
+        conf = Confirmation("R999", "test@test.com", "R7", datetime.date(2026, 11, 12), datetime.date(2026, 11, 14))
+        
+        sender.send_confirmation(conf)
+        self.assertEqual(sender.counts.enqueued, 1)
+        self.assertEqual(sender.counts.refused, 0)
+        
+        sender.send_confirmation(conf)
+        self.assertEqual(sender.counts.enqueued, 1)
+        self.assertEqual(sender.counts.refused, 1)
+        
+        sender.stop_and_drain()
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,11 @@
-"""P09 - Hotel booking: fixes the race condition with a PostgreSQL exclusion constraint."""
+"""P10 - Hotel booking: bounded async work for notifications."""
 from __future__ import annotations
 
 import os
 import sys
 import threading
 import time
+import signal
 from contextlib import contextmanager
 from datetime import date
 
@@ -15,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from hotel_booking.api import create_app
 from hotel_booking.api_cache import AvailabilityCache
-from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications.internal import QueuedNotificationSender
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import InMemoryIdGenerator, InMemoryReservationStore, PostgresIdGenerator, PostgresReservationStore
 from hotel_booking.rooms import Room
@@ -37,8 +38,8 @@ def names(rooms: list[Room]) -> str:
 
 def run_demo() -> None:
     store = InMemoryReservationStore()
-    email = EmailNotificationSender()
-    service = BookingService(CATALOG.all(), store, email, InMemoryIdGenerator())
+    notifier = QueuedNotificationSender(maxsize=100, worker_delay=0.01)
+    service = BookingService(CATALOG.all(), store, notifier, InMemoryIdGenerator())
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
     print(f"Maya books R7 12-14 Nov: {service.reserve(MAYA, R7, nov(12, 14))}")
     print(f"Omar books R7 13-15 Nov: {service.reserve(OMAR, R7, nov(13, 15))}")
@@ -47,11 +48,13 @@ def run_demo() -> None:
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
     print(f"Maya cancels R101: {service.cancel('R101')}")
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
-    print(f"Confirmation emails sent: {email.sent}")
+    print(f"Notifications enqueued: {notifier.counts.enqueued}")
+    notifier.stop_and_drain()
 
 def run_race() -> None:
     store = InMemoryReservationStore()
-    service = BookingService(CATALOG.all(), store, EmailNotificationSender(), InMemoryIdGenerator(), slow_step_seconds=0.5)
+    notifier = QueuedNotificationSender(maxsize=100, worker_delay=0.01)
+    service = BookingService(CATALOG.all(), store, notifier, InMemoryIdGenerator(), slow_step_seconds=0.5)
     stay = nov(12, 14)
     results: dict[str, BookingResult] = {}
     print("Maya and Omar both book R7 for 12-14 Nov at the same moment...")
@@ -66,6 +69,7 @@ def run_race() -> None:
     print(f"Omar: {results['Omar']}")
     confirmed = store.count_confirmed(R7, stay)
     print("Only one guest has R7." if confirmed == 1 else f"Confirmed reservations for R7 on 12-14 Nov: {confirmed}")
+    notifier.stop_and_drain()
 
 def run_api() -> None:
     port = int(os.getenv("HOTEL_PORT", "5080"))
@@ -73,7 +77,8 @@ def run_api() -> None:
     
     engine = create_engine(f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_DB_PORT', '5432')}/hotel")
     rooms = PostgresRoomCatalog(engine).all()
-    email = EmailNotificationSender()
+    
+    notifier = QueuedNotificationSender(maxsize=100, worker_delay=0.1)
     redis_client = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
     cache = AvailabilityCache(redis_client)
 
@@ -82,11 +87,21 @@ def run_api() -> None:
         with Session(engine) as session:
             store = PostgresReservationStore(session, rooms)
             id_gen = PostgresIdGenerator(session)
-            yield BookingService(rooms, store, email, id_gen, slow_step_seconds=slow_step)
+            yield BookingService(rooms, store, notifier, id_gen, slow_step_seconds=slow_step)
             store.save_changes()
 
+    app = create_app(rooms, unit_of_work, cache, notifier)
+    
+    def shutdown_handler(signum, frame):
+        print("\nShutting down, draining notification queue...")
+        notifier.stop_and_drain()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown_handler)
+    signal.signal(signal.SIGTERM, shutdown_handler)
+
     print(f"Starting API on http://localhost:{port} ...")
-    uvicorn.run(create_app(rooms, unit_of_work, cache), host="localhost", port=port, log_level="warning")
+    uvicorn.run(app, host="localhost", port=port, log_level="warning")
 
 if __name__ == "__main__":
     if "--race" in sys.argv:

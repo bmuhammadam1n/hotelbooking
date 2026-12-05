@@ -65,3 +65,10 @@ Refactoring is the process of restructuring existing computer code **without cha
 - Checks: 15 green (12 tests + 3 contracts).
 - API: Seven curl requests match expected outputs exactly.
 - Restart check: Booking survived app restart, proving PostgreSQL persistence.
+
+## P10 Design Notes
+### Queue behavior
+- Booking requests now return immediately (201).
+- Notifications are handed to a bounded background queue (maxsize=100).
+- If the queue is full, the notification is counted as `refused`, but the booking still succeeds.
+- Graceful shutdown drains the queue to prevent losing in-flight emails.

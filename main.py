@@ -1,4 +1,4 @@
-"""P10 - Hotel booking: bounded async work for notifications."""
+"""P11 - Hotel booking: idempotent booking with safe retries."""
 from __future__ import annotations
 
 import os
@@ -18,7 +18,13 @@ from hotel_booking.api import create_app
 from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.notifications.internal import QueuedNotificationSender
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
-from hotel_booking.reservations.internal import InMemoryIdGenerator, InMemoryReservationStore, PostgresIdGenerator, PostgresReservationStore
+from hotel_booking.reservations.internal import (
+    InMemoryIdGenerator,
+    InMemoryReservationStore,
+    PostgresIdGenerator,
+    PostgresIdempotencyStore,
+    PostgresReservationStore,
+)
 from hotel_booking.rooms import Room
 from hotel_booking.rooms.internal import InMemoryRoomCatalog, PostgresRoomCatalog
 
@@ -39,6 +45,7 @@ def names(rooms: list[Room]) -> str:
 def run_demo() -> None:
     store = InMemoryReservationStore()
     notifier = QueuedNotificationSender(maxsize=100, worker_delay=0.01)
+    idempotency = type('DummyIdempotency', (), {'claim': lambda *args: None, 'record': lambda *args: None})()
     service = BookingService(CATALOG.all(), store, notifier, InMemoryIdGenerator())
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
     print(f"Maya books R7 12-14 Nov: {service.reserve(MAYA, R7, nov(12, 14))}")
@@ -86,9 +93,15 @@ def run_api() -> None:
     def unit_of_work():
         with Session(engine) as session:
             store = PostgresReservationStore(session, rooms)
+            idempotency = PostgresIdempotencyStore(session)
             id_gen = PostgresIdGenerator(session)
-            yield BookingService(rooms, store, notifier, id_gen, slow_step_seconds=slow_step)
-            store.save_changes()
+            service = BookingService(rooms, store, notifier, id_gen, slow_step_seconds=slow_step)
+            try:
+                yield service, idempotency
+                store.save_changes()  # <-- THIS COMMITS THE TRANSACTION!
+            except Exception:
+                session.rollback()
+                raise
 
     app = create_app(rooms, unit_of_work, cache, notifier)
     

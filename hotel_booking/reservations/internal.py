@@ -1,19 +1,26 @@
 from __future__ import annotations
+
 from datetime import date
-from sqlalchemy import exists, func, select, text
+
+from sqlalchemy import Column, Integer, String, exists, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
 from hotel_booking.rooms import Room
 from hotel_booking.reservations.booking import OverlapRejected
+from hotel_booking.reservations.idempotency import KeyClaim, IdempotencyStore
+
 
 class InMemoryIdGenerator:
     def __init__(self) -> None:
         self._next = 101
+
     def next_id(self) -> str:
         res = f"R{self._next}"
         self._next += 1
         return res
+
 
 class InMemoryReservationStore:
     def __init__(self) -> None:
@@ -33,10 +40,14 @@ class InMemoryReservationStore:
     def count_confirmed(self, room: Room, stay: DateRange) -> int:
         return sum(1 for row in self._rows if row.blocks(room, stay))
 
+
 class ReservationsTables(DeclarativeBase):
+    """The tables the Reservations module owns."""
     pass
 
+
 class ReservationRow(ReservationsTables):
+    """One row of the reservations table in db/init.sql."""
     __tablename__ = "reservations"
     id: Mapped[str] = mapped_column(primary_key=True)
     guest_name: Mapped[str]
@@ -46,6 +57,7 @@ class ReservationRow(ReservationsTables):
     check_out: Mapped[date]
     status: Mapped[str]
 
+
 class PostgresIdGenerator:
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -54,7 +66,10 @@ class PostgresIdGenerator:
         result = self._session.execute(text("SELECT nextval('reservation_id_seq')")).scalar()
         return f"R{result}"
 
+
 class PostgresReservationStore:
+    """Keeps reservations in PostgreSQL. main.py creates one per request (a unit of work)."""
+
     def __init__(self, session: Session, rooms: list[Room]) -> None:
         self._session = session
         self._rooms = {room.number: room for room in rooms}
@@ -116,3 +131,42 @@ class PostgresReservationStore:
         for row, reservation in self._loaded:
             row.status = reservation.status
         self._session.commit()
+
+
+class IdempotencyRow(ReservationsTables):
+    """One row of the idempotency_keys table in db/init.sql."""
+    __tablename__ = "idempotency_keys"
+    key = Column(String, primary_key=True)
+    request_hash = Column(String, nullable=False)
+    reservation_id = Column(String, nullable=True)
+    response_body = Column(String, nullable=True)
+    response_status = Column(Integer, nullable=True)
+
+
+class PostgresIdempotencyStore(IdempotencyStore):
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def claim(self, key: str, request_hash: str) -> KeyClaim | None:
+        try:
+            row = IdempotencyRow(key=key, request_hash=request_hash)
+            self._session.add(row)
+            self._session.flush()
+            return None  # Claimed successfully, proceed with booking
+        except IntegrityError:
+            self._session.rollback()
+            row = self._session.get(IdempotencyRow, key)
+            if row is None:
+                raise RuntimeError("Idempotency key disappeared")
+            if row.request_hash != request_hash:
+                raise ValueError("Idempotency key reused for different request")
+            if row.reservation_id is not None:
+                return KeyClaim(row.reservation_id, row.response_body, row.response_status)
+            return None  # First request still processing
+
+    def record(self, key: str, reservation_id: str, response_body: str, response_status: int) -> None:
+        row = self._session.get(IdempotencyRow, key)
+        if row:
+            row.reservation_id = reservation_id
+            row.response_body = response_body
+            row.response_status = response_status

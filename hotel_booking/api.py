@@ -1,21 +1,23 @@
 """The HTTP API: three endpoints that turn HTTP requests into BookingService calls and back."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from contextlib import AbstractContextManager
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Tuple
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Header
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from hotel_booking.notifications import NotificationCounts
-from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
+from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest, IdempotencyStore
 from hotel_booking.rooms import Room
 
-UnitOfWork = Callable[[], AbstractContextManager[BookingService]]
+UnitOfWork = Callable[[], AbstractContextManager[Tuple[BookingService, IdempotencyStore]]]
 
 FIELDS = ("guestName", "guestEmail", "room", "checkIn", "checkOut")
 BODY_DETAIL = "The body must be JSON with guestName, guestEmail, room, checkIn and checkOut."
@@ -85,7 +87,7 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache, notifier) -> 
         if cached:
             return JSONResponse(cached)
 
-        with unit_of_work() as service:
+        with unit_of_work() as (service, idempotency):
             free = service.find_free_rooms(stay)
             query_count += 1
         
@@ -101,27 +103,48 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, cache, notifier) -> 
         return JSONResponse(response_data)
 
     @app.post("/reservations")
-    def reserve(body: Any = Body(None)) -> JSONResponse:
+    def reserve(
+        body: Any = Body(None), 
+        idempotency_key: str | None = Header(None, alias="Idempotency-Key")
+    ) -> JSONResponse:
         if not isinstance(body, dict) or not all(isinstance(body.get(field), str) and body[field] for field in FIELDS):
             return problem(400, "InvalidRequest", BODY_DETAIL)
-        check_in, check_out = parse_date(body["checkIn"]), parse_date(body["checkOut"])
-        if check_in is None or check_out is None:
-            return problem(400, "InvalidDates", DATE_DETAIL)
-        room = next((room for room in rooms if room.number == body["room"]), None)
-        if room is None:
-            return problem(400, "UnknownRoom", f"There is no room {body['room']}.")
-
-        with unit_of_work() as service:
-            result = service.reserve(Guest(body["guestName"], body["guestEmail"]), room, DateRange(check_in, check_out))
         
+        request_hash = hashlib.md5(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        
+        with unit_of_work() as (service, idempotency):
+            if idempotency_key:
+                try:
+                    claim = idempotency.claim(idempotency_key, request_hash)
+                except ValueError:
+                    return problem(422, "UnprocessableEntity", "Idempotency key reused for different request")
+                
+                if claim and claim.response_status:
+                    return JSONResponse(json.loads(claim.response_body), status_code=claim.response_status)
+            
+            check_in, check_out = parse_date(body["checkIn"]), parse_date(body["checkOut"])
+            if check_in is None or check_out is None:
+                return problem(400, "InvalidDates", DATE_DETAIL)
+            room = next((room for room in rooms if room.number == body["room"]), None)
+            if room is None:
+                return problem(400, "UnknownRoom", f"There is no room {body['room']}.")
+
+            result = service.reserve(Guest(body["guestName"], body["guestEmail"]), room, DateRange(check_in, check_out))
+            response = to_http(result)
+            
+            if idempotency_key:
+                body_str = response.body.decode() if isinstance(response.body, bytes) else str(response.body)
+                idempotency.record(idempotency_key, result.reservation_id or "", body_str, response.status_code)
+            
+        # FIXED: Invalidate cache on ANY successful booking, not just idempotent ones
         if result.outcome == "Accepted":
             cache.invalidate()
             
-        return to_http(result)
+        return response
 
     @app.delete("/reservations/{reservation_id}")
     def cancel(reservation_id: str) -> Response:
-        with unit_of_work() as service:
+        with unit_of_work() as (service, idempotency):
             cancelled = service.cancel(reservation_id)
         if not cancelled:
             return problem(404, "NotFound", f"There is no confirmed reservation {reservation_id}.")
